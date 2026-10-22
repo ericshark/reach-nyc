@@ -4,8 +4,10 @@ import type { SegmentCosts } from "./modes.ts";
 
 /** Predecessor codes: >= 0 is the incoming directed edge; these mark search seeds. */
 export const PRED_ORIGIN = -1;
+/** A walk that starts where the traveler left a car or bike (see Router bike/car fields). */
+export const PRED_HANDOFF = -2;
 /** Seeds from transit stops are stored as PRED_STOP_BASE - stopIndex. */
-export const PRED_STOP_BASE = -2;
+export const PRED_STOP_BASE = -3;
 export const NO_PRED = -0x7fffffff;
 
 export interface Seed {

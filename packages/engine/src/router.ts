@@ -15,7 +15,7 @@ import {
 } from "./modes.ts";
 import { Raptor, INF_TIME, type AccessStop, type RaptorSnapshot } from "./raptor.ts";
 import type { CoverageMask } from "./raster.ts";
-import { PRED_ORIGIN, PRED_STOP_BASE, StreetSearch, type Seed } from "./street-search.ts";
+import { PRED_HANDOFF, PRED_ORIGIN, PRED_STOP_BASE, StreetSearch, type Seed } from "./street-search.ts";
 import { UNLINKED, type StopTable, type Timetable } from "./transit.ts";
 
 export interface FieldRequest {
@@ -35,11 +35,10 @@ export interface JourneyState {
   origin: Snap;
   /** Final seconds after departure per street node. */
   seconds: Float32Array;
+  /** Predecessors of the final (walking) search; seeds are origin, handoff or stop codes. */
   pred: Int32Array;
-  /** Bike and car: which nodes are faster on foot (1) than by the mode (0). */
-  walkWins?: Uint8Array;
-  walkPred?: Int32Array;
-  walkSeconds?: Float32Array;
+  /** Bike and car: the vehicle search, before parking and walking the last stretch. */
+  vehicle?: { seconds: Float32Array; pred: Int32Array };
   transit?: {
     timetable: Timetable;
     raptor: RaptorSnapshot;
@@ -174,43 +173,45 @@ export class Router {
       const modeMask = request.mode === "bike" ? EdgeMode.BIKE | EdgeMode.BIKE_PUSH : EdgeMode.CAR;
       const start = this.graph.snap(request.lon, request.lat, modeMask, 600);
       if (!start) return { error: "no-street" };
-      const overhead =
-        request.mode === "bike" ? BIKE_OVERHEAD_SECONDS / 2 : CAR_START_MINUTES * 60;
+      const overhead = request.mode === "bike" ? BIKE_OVERHEAD_SECONDS / 2 : CAR_START_MINUTES * 60;
       const startWalk = start.offset / request.options.walkSpeed;
-      this.search.run(this.seedsFor(start, costs, overhead + startWalk), costs, maxSeconds);
+      this.secondary.run(this.seedsFor(start, costs, overhead + startWalk), costs, maxSeconds);
+      const vehicleSeconds = this.secondary.time.slice();
+      const vehiclePred = this.secondary.pred.slice();
 
+      const park = (n: number) =>
+        request.mode === "bike" ? BIKE_OVERHEAD_SECONDS / 2 : PARKING_MINUTES[this.graph.nodeZone[n]] * 60;
+      const seeds: Seed[] = this.seedsFor(origin, walk, offWalk);
+      if (request.mode === "car") {
+        // Drivers park and walk the last stretch to sidewalks, plazas and paths. Walking
+        // only needs to start where the road network meets pedestrian-only ways; every
+        // other node keeps its drive-and-park time below.
+        const { edgeOffsets, edgeModes } = this.graph;
+        for (let n = 0; n < vehicleSeconds.length; n++) {
+          const t = vehicleSeconds[n];
+          if (t === Infinity || t + park(n) > maxSeconds) continue;
+          let boundary = false;
+          for (let e = edgeOffsets[n]; e < edgeOffsets[n + 1] && !boundary; e++) {
+            boundary = (edgeModes[e] & EdgeMode.WALK) !== 0 && (edgeModes[e] & EdgeMode.CAR) === 0;
+          }
+          if (boundary) seeds.push({ node: n, time: t + park(n), pred: PRED_HANDOFF });
+        }
+      }
+      // Cyclists can push through pedestrian space, so walking only matters near the start.
+      this.search.run(seeds, walk, request.mode === "car" ? maxSeconds : Math.min(maxSeconds, 600));
       const seconds = this.search.time.slice();
       const pred = this.search.pred.slice();
       for (let n = 0; n < seconds.length; n++) {
-        if (seconds[n] === Infinity) continue;
-        const arriveOverhead =
-          request.mode === "bike"
-            ? BIKE_OVERHEAD_SECONDS / 2
-            : PARKING_MINUTES[this.graph.nodeZone[n]] * 60;
-        seconds[n] += arriveOverhead;
-      }
-      // Short trips are faster on foot; walking covers at most the overhead window.
-      const walkWindow = Math.min(maxSeconds, request.mode === "bike" ? 600 : 1500);
-      this.secondary.run(this.seedsFor(origin, walk, offWalk), walk, walkWindow);
-      const walkSeconds = this.secondary.time.slice();
-      const walkWins = new Uint8Array(seconds.length);
-      for (let n = 0; n < seconds.length; n++) {
-        if (walkSeconds[n] < seconds[n]) {
-          seconds[n] = walkSeconds[n];
-          walkWins[n] = 1;
+        const t = vehicleSeconds[n];
+        if (t === Infinity) continue;
+        const arrive = t + park(n);
+        if (arrive < seconds[n] && arrive <= maxSeconds) {
+          seconds[n] = arrive;
+          pred[n] = PRED_HANDOFF;
         }
-        if (seconds[n] > maxSeconds) seconds[n] = Infinity;
       }
       return {
-        state: {
-          request,
-          origin,
-          seconds,
-          pred,
-          walkWins,
-          walkPred: this.secondary.pred.slice(),
-          walkSeconds,
-        },
+        state: { request, origin, seconds, pred, vehicle: { seconds: vehicleSeconds, pred: vehiclePred } },
         segmentSpeed: costs.drawSpeed,
       };
     }

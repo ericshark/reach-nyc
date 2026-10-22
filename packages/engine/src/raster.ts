@@ -24,6 +24,11 @@ export class CoverageMask {
     this.bits = bits;
   }
 
+  coversCell(col: number, row: number): boolean {
+    const index = row * this.meta.width + col;
+    return (this.bits[index >> 3] & (1 << (index & 7))) !== 0;
+  }
+
   covers(mx: number, my: number): boolean {
     const { x0, y0, cell, width, height } = this.meta;
     const col = Math.floor((mx - x0) / cell);
@@ -125,51 +130,64 @@ export function rasterize(graph: StreetGraph, nodeSeconds: Float32Array, options
   const seconds = new Float32Array(width * height).fill(Infinity);
   const inverseCell = 1 / cell;
 
-  const write = (x: number, y: number, t: number) => {
-    const col = ((x - minX) * inverseCell) | 0;
-    const row = ((y - minY) * inverseCell) | 0;
-    if (col < 0 || row < 0 || col >= width || row >= height) return;
-    const i = row * width + col;
-    if (t < seconds[i]) seconds[i] = t;
-  };
-
   const shapes = shapeMercator(graph);
-  const px: number[] = [];
-  const py: number[] = [];
+  const { geomOffsets, segA, segB, segLength } = graph;
+  const shapeX = shapes.mx;
+  const shapeY = shapes.my;
+  // Reused polyline buffers (x, y per vertex) to avoid allocating per segment.
+  let px = new Float64Array(64);
+  let py = new Float64Array(64);
   for (let s = 0; s < graph.segmentCount; s++) {
-    const a = graph.segA[s];
-    const b = graph.segB[s];
+    const a = segA[s];
+    const b = segB[s];
     const ta = nodeSeconds[a];
     const tb = nodeSeconds[b];
     if (!(ta <= maxSeconds || tb <= maxSeconds)) continue;
-    const speed = Math.max(segmentSpeed[s], walkSpeed);
-    const length = graph.segLength[s];
-
-    px.length = 0;
-    py.length = 0;
-    px.push(nodeMx[a]);
-    py.push(nodeMy[a]);
-    for (let k = graph.geomOffsets[s]; k < graph.geomOffsets[s + 1]; k++) {
-      px.push(shapes.mx[k]);
-      py.push(shapes.my[k]);
+    const speed = segmentSpeed[s] > walkSpeed ? segmentSpeed[s] : walkSpeed;
+    const length = segLength[s];
+    const g0 = geomOffsets[s];
+    const g1 = geomOffsets[s + 1];
+    const count = g1 - g0 + 2;
+    if (count > px.length) {
+      px = new Float64Array(count * 2);
+      py = new Float64Array(count * 2);
     }
-    px.push(nodeMx[b]);
-    py.push(nodeMy[b]);
+    px[0] = nodeMx[a];
+    py[0] = nodeMy[a];
+    for (let k = g0; k < g1; k++) {
+      px[k - g0 + 1] = shapeX[k];
+      py[k - g0 + 1] = shapeY[k];
+    }
+    px[count - 1] = nodeMx[b];
+    py[count - 1] = nodeMy[b];
 
     let total = 0;
-    for (let k = 1; k < px.length; k++) total += Math.hypot(px[k] - px[k - 1], py[k] - py[k - 1]);
-    const metersPerMercator = total > 0 ? length / total : 0;
-    let along = 0;
-    for (let k = 1; k < px.length; k++) {
+    for (let k = 1; k < count; k++) {
       const dx = px[k] - px[k - 1];
       const dy = py[k] - py[k - 1];
-      const piece = Math.hypot(dx, dy);
+      total += Math.sqrt(dx * dx + dy * dy);
+    }
+    const metersPerMercator = total > 0 ? length / total : 0;
+    let along = 0;
+    for (let k = 1; k < count; k++) {
+      const x0 = px[k - 1];
+      const y0 = py[k - 1];
+      const dx = px[k] - x0;
+      const dy = py[k] - y0;
+      const piece = Math.sqrt(dx * dx + dy * dy);
       const steps = Math.max(1, Math.ceil(piece * inverseCell * 2));
       for (let j = k === 1 ? 0 : 1; j <= steps; j++) {
         const f = j / steps;
         const dA = (along + piece * f) * metersPerMercator;
-        const t = Math.min(ta + dA / speed, tb + (length - dA) / speed);
-        if (t <= maxSeconds) write(px[k - 1] + dx * f, py[k - 1] + dy * f, t);
+        const fromA = ta + dA / speed;
+        const fromB = tb + (length - dA) / speed;
+        const t = fromA < fromB ? fromA : fromB;
+        if (t > maxSeconds) continue;
+        const col = ((x0 + dx * f - minX) * inverseCell) | 0;
+        const row = ((y0 + dy * f - minY) * inverseCell) | 0;
+        if (col < 0 || row < 0 || col >= width || row >= height) continue;
+        const i = row * width + col;
+        if (t < seconds[i]) seconds[i] = t;
       }
       along += piece;
     }
@@ -181,16 +199,33 @@ export function rasterize(graph: StreetGraph, nodeSeconds: Float32Array, options
   const mask = options.mask;
   const x0 = graph.originX + minX;
   const y0 = graph.originY + minY;
+  // Map each grid column and row to a mask column and row once, instead of per cell.
+  let maskCols: Int32Array | null = null;
+  let maskRows: Int32Array | null = null;
+  if (mask) {
+    const m = mask.meta;
+    maskCols = new Int32Array(width);
+    maskRows = new Int32Array(height);
+    for (let col = 0; col < width; col++) {
+      const c = Math.floor((x0 + (col + 0.5) * cell - m.x0) / m.cell);
+      maskCols[col] = c >= 0 && c < m.width ? c : -1;
+    }
+    for (let row = 0; row < height; row++) {
+      const r = Math.floor((y0 + (row + 0.5) * cell - m.y0) / m.cell);
+      maskRows[row] = r >= 0 && r < m.height ? r : -1;
+    }
+  }
   for (let row = 0; row < height; row++) {
-    const my = y0 + (row + 0.5) * cell;
+    const maskRow = maskRows ? maskRows[row] : 0;
     for (let col = 0; col < width; col++) {
       const i = row * width + col;
       const t = seconds[i];
-      if (t > maxSeconds || (mask && !mask.covers(x0 + (col + 0.5) * cell, my))) {
-        minutes[i] = UNREACHED_MINUTES;
-      } else {
-        minutes[i] = t / 60;
+      let covered = t <= maxSeconds;
+      if (covered && mask) {
+        const maskCol = maskCols![col];
+        covered = maskRow >= 0 && maskCol >= 0 && mask.coversCell(maskCol, maskRow);
       }
+      minutes[i] = covered ? t / 60 : UNREACHED_MINUTES;
     }
   }
   return { width, height, x0, y0, cell, minutes };
@@ -212,35 +247,64 @@ function spill(
   for (let i = 0; i < seconds.length; i++) distance[i] = seconds[i] === Infinity ? Infinity : 0;
   const straight = cellMeters;
   const diagonal = cellMeters * Math.SQRT2;
-  const relax = (i: number, j: number, step: number) => {
-    const d = distance[j] + step;
-    if (d > spillMeters) return;
-    const t = seconds[j] + step / walkSpeed;
-    if (t < seconds[i]) {
-      seconds[i] = t;
-      distance[i] = d;
-    }
-  };
+  const straightTime = straight / walkSpeed;
+  const diagonalTime = diagonal / walkSpeed;
+  // Forward pass: neighbors to the left and above.
   for (let row = 0; row < height; row++) {
     for (let col = 0; col < width; col++) {
       const i = row * width + col;
-      if (col > 0) relax(i, i - 1, straight);
-      if (row > 0) {
-        relax(i, i - width, straight);
-        if (col > 0) relax(i, i - width - 1, diagonal);
-        if (col < width - 1) relax(i, i - width + 1, diagonal);
+      let best = seconds[i];
+      let bestDistance = distance[i];
+      if (col > 0 && distance[i - 1] + straight <= spillMeters && seconds[i - 1] + straightTime < best) {
+        best = seconds[i - 1] + straightTime;
+        bestDistance = distance[i - 1] + straight;
       }
+      if (row > 0) {
+        const up = i - width;
+        if (distance[up] + straight <= spillMeters && seconds[up] + straightTime < best) {
+          best = seconds[up] + straightTime;
+          bestDistance = distance[up] + straight;
+        }
+        if (col > 0 && distance[up - 1] + diagonal <= spillMeters && seconds[up - 1] + diagonalTime < best) {
+          best = seconds[up - 1] + diagonalTime;
+          bestDistance = distance[up - 1] + diagonal;
+        }
+        if (col < width - 1 && distance[up + 1] + diagonal <= spillMeters && seconds[up + 1] + diagonalTime < best) {
+          best = seconds[up + 1] + diagonalTime;
+          bestDistance = distance[up + 1] + diagonal;
+        }
+      }
+      seconds[i] = best;
+      distance[i] = bestDistance;
     }
   }
+  // Backward pass: neighbors to the right and below.
   for (let row = height - 1; row >= 0; row--) {
     for (let col = width - 1; col >= 0; col--) {
       const i = row * width + col;
-      if (col < width - 1) relax(i, i + 1, straight);
-      if (row < height - 1) {
-        relax(i, i + width, straight);
-        if (col < width - 1) relax(i, i + width + 1, diagonal);
-        if (col > 0) relax(i, i + width - 1, diagonal);
+      let best = seconds[i];
+      let bestDistance = distance[i];
+      if (col < width - 1 && distance[i + 1] + straight <= spillMeters && seconds[i + 1] + straightTime < best) {
+        best = seconds[i + 1] + straightTime;
+        bestDistance = distance[i + 1] + straight;
       }
+      if (row < height - 1) {
+        const down = i + width;
+        if (distance[down] + straight <= spillMeters && seconds[down] + straightTime < best) {
+          best = seconds[down] + straightTime;
+          bestDistance = distance[down] + straight;
+        }
+        if (col < width - 1 && distance[down + 1] + diagonal <= spillMeters && seconds[down + 1] + diagonalTime < best) {
+          best = seconds[down + 1] + diagonalTime;
+          bestDistance = distance[down + 1] + diagonal;
+        }
+        if (col > 0 && distance[down - 1] + diagonal <= spillMeters && seconds[down - 1] + diagonalTime < best) {
+          best = seconds[down - 1] + diagonalTime;
+          bestDistance = distance[down - 1] + diagonal;
+        }
+      }
+      seconds[i] = best;
+      distance[i] = bestDistance;
     }
   }
 }

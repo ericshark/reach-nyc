@@ -3,7 +3,7 @@ import type { StreetGraph } from "./graph.ts";
 import { CAR_START_MINUTES, PARKING_MINUTES, BIKE_OVERHEAD_SECONDS } from "./modes.ts";
 import { INF_TIME, ParentKind } from "./raptor.ts";
 import type { JourneyState } from "./router.ts";
-import { NO_PRED, PRED_ORIGIN, PRED_STOP_BASE } from "./street-search.ts";
+import { NO_PRED, PRED_HANDOFF, PRED_ORIGIN, PRED_STOP_BASE } from "./street-search.ts";
 import type { StopTable } from "./transit.ts";
 
 export type LegKind = "walk" | "bike" | "drive" | "park" | "wait" | "ride" | "transfer" | "station";
@@ -99,46 +99,46 @@ export function journeyTo(
   const { request } = state;
   const originPoint: [number, number] = [state.origin.lon, state.origin.lat];
 
-  if (request.mode === "bike" || request.mode === "car") {
-    const viaWalk = state.walkWins?.[node] === 1;
-    const trace = traceStreets(graph, viaWalk ? state.walkPred! : state.pred, node);
-    if (!trace) return null;
-    trace.path.unshift(originPoint);
-    if (viaWalk) {
+  if ((request.mode === "bike" || request.mode === "car") && state.vehicle) {
+    const final = traceStreets(graph, state.pred, node);
+    if (!final) return null;
+    if (final.seed !== PRED_HANDOFF) {
+      final.path.unshift(originPoint);
       return {
         seconds: total,
-        legs: [{ kind: "walk", seconds: total, meters: trace.meters, streets: trace.streets, path: trace.path }],
+        legs: [{ kind: "walk", seconds: total, meters: final.meters, streets: final.streets, path: final.path }],
       };
     }
+    const handoff = final.startNode;
+    const ride = traceStreets(graph, state.vehicle.pred, handoff);
+    if (!ride) return null;
+    ride.path.unshift(originPoint);
+    const vehicleSeconds = state.vehicle.seconds[handoff];
+    const lastWalk: Leg = {
+      kind: "walk",
+      seconds: total - state.seconds[handoff],
+      meters: final.meters,
+      streets: final.streets,
+      path: final.path,
+    };
     if (request.mode === "bike") {
       return {
         seconds: total,
         legs: [
-          {
-            kind: "bike",
-            seconds: total - BIKE_OVERHEAD_SECONDS,
-            meters: trace.meters,
-            streets: trace.streets,
-            path: trace.path,
-          },
-          { kind: "park", seconds: BIKE_OVERHEAD_SECONDS, path: [] },
+          { kind: "bike", seconds: vehicleSeconds, meters: ride.meters, streets: ride.streets, path: ride.path },
+          { kind: "park", seconds: BIKE_OVERHEAD_SECONDS / 2, path: [] },
+          lastWalk,
         ],
       };
     }
-    const parking = PARKING_MINUTES[graph.nodeZone[node]] * 60;
     const start = CAR_START_MINUTES * 60;
     return {
       seconds: total,
       legs: [
         { kind: "walk", seconds: start, path: [] },
-        {
-          kind: "drive",
-          seconds: total - parking - start,
-          meters: trace.meters,
-          streets: trace.streets,
-          path: trace.path,
-        },
-        { kind: "park", seconds: parking, path: [] },
+        { kind: "drive", seconds: vehicleSeconds - start, meters: ride.meters, streets: ride.streets, path: ride.path },
+        { kind: "park", seconds: PARKING_MINUTES[graph.nodeZone[handoff]] * 60, path: [] },
+        lastWalk,
       ],
     };
   }

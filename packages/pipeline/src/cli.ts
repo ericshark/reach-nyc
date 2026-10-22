@@ -128,6 +128,12 @@ for (const [key, file] of Object.entries(publisher.files)) {
   log(`  ${key.padEnd(18)} ${(file.compressedBytes / 1e6).toFixed(2).padStart(6)} MB  (${(file.bytes / 1e6).toFixed(1)} MB raw)`);
 }
 
+// Download budgets from the implementation plan; phones must be able to load a city.
+const BUDGET_MB: Record<string, number> = { streets: 8, "transit-weekday": 15, "transit-saturday": 15, "transit-sunday": 15 };
+const overBudget = Object.entries(BUDGET_MB).filter(([key, mb]) => (publisher.files[key]?.compressedBytes ?? 0) > mb * 1e6);
+for (const [key, mb] of overBudget) console.error(`  ✗ ${key} exceeds its ${mb} MB compressed budget`);
+if (overBudget.length) process.exitCode = 1;
+
 if (values["keep-work"]) {
   writeFileSync(join(workDir, "streets.bin"), streets.bytes);
   writeFileSync(join(workDir, "stops.bin"), transit.output.stopsBytes);

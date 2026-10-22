@@ -218,10 +218,11 @@ export function MapView() {
   const cutoff = useApp((s) => s.cutoff);
 
   useEffect(() => {
+    const start = useApp.getState().origin;
     const map = new maplibregl.Map({
       container: container.current!,
       style: basemapStyle(themeRef.current),
-      center: [-73.96, 40.73],
+      center: start ? [start.lon, start.lat] : [-73.96, 40.73],
       zoom: 11.2,
       minZoom: 9,
       maxZoom: 18.5,
@@ -234,6 +235,14 @@ export function MapView() {
       pitchWithRotate: false,
     });
     map.touchZoomRotate.disableRotation();
+    // Keep the origin centered in the part of the map the panel doesn't cover.
+    const pad = () => {
+      const mobile = window.innerWidth < 900;
+      map.setPadding(mobile ? { top: 0, left: 0, right: 0, bottom: window.innerHeight * 0.45 } : { top: 0, bottom: 0, right: 0, left: 400 });
+    };
+    pad();
+    if (start) map.jumpTo({ center: [start.lon, start.lat] });
+    window.addEventListener("resize", pad);
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
     mapRef.current = map;
     const layer = layerRef.current;
@@ -278,6 +287,7 @@ export function MapView() {
       markerRef.current = null;
       lastOrigin.current = "";
       mapRef.current = null;
+      window.removeEventListener("resize", pad);
       map.remove();
     };
   }, []);

@@ -1,0 +1,31 @@
+{
+  "name": "@reach/web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "preview": "node scripts/serve.mjs --preview",
+    "build": "vite build",
+    "test:e2e": "PW_HEADLESS=true playwright test"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter-tight": "^5.3.0",
+    "comlink": "^4.4.2",
+    "lucide-react": "^1.61.0",
+    "maplibre-gl": "^6.15.0",
+    "minisearch": "^7.2.0",
+    "opening_hours": "^3.15.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.4",
+    "zustand": "^5.0.15"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.64.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "vite": "^8.3.5"
+  }
+}

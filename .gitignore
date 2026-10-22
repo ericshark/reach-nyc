@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.local
+*.tsbuildinfo
+
+# Downloaded sources and generated city bundles are reproducible with `npm run data:build`.
+data/
+apps/web/public/data/
+tools/validate-r5/.venv/
